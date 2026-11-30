@@ -3,6 +3,7 @@ import type { PoolClient, QueryResultRow } from "pg";
 import { z } from "zod";
 import { ApiError } from "@/lib/api";
 import { withTransaction } from "@/lib/db";
+import { moveInventory } from "./inventory-db";
 
 const uuid = z.string().uuid();
 export const createOrderSchema = z
@@ -110,7 +111,7 @@ export async function createOrder(
         "Cada produto deve aparecer uma única vez no pedido.",
       );
     const products = await client.query<ProductRow>(
-      "SELECT id, name, price_cents, stock_quantity FROM products WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND available FOR UPDATE",
+      "SELECT id, name, price_cents, stock_quantity FROM products WHERE tenant_id = $1 AND id = ANY($2::uuid[]) AND available ORDER BY id FOR UPDATE",
       [tenant.id, productIds],
     );
     if (products.rows.length !== input.items.length)
@@ -131,7 +132,7 @@ export async function createOrder(
       throw new ApiError(400, "Complementos repetidos.");
     const options = optionIds.length
       ? await client.query<OptionRow>(
-          "SELECT o.id, o.option_group_id, g.product_id, o.name, o.additional_price_cents, g.min_selections, g.max_selections, g.required, o.stock_quantity FROM product_options o JOIN product_option_groups g ON g.id = o.option_group_id AND g.tenant_id = o.tenant_id WHERE o.tenant_id = $1 AND o.id = ANY($2::uuid[]) AND o.available FOR UPDATE",
+          "SELECT o.id, o.option_group_id, g.product_id, o.name, o.additional_price_cents, g.min_selections, g.max_selections, g.required, o.stock_quantity FROM product_options o JOIN product_option_groups g ON g.id = o.option_group_id AND g.tenant_id = o.tenant_id WHERE o.tenant_id = $1 AND o.id = ANY($2::uuid[]) AND o.available ORDER BY o.id FOR UPDATE OF o",
           [tenant.id, optionIds],
         )
       : { rows: [] as OptionRow[] };
@@ -285,7 +286,7 @@ export async function createOrder(
           row.total,
         ],
       );
-      for (const option of row.selected)
+      for (const option of row.selected) {
         await client.query(
           "INSERT INTO order_item_options (tenant_id, order_item_id, product_option_id, option_name, additional_price_cents) VALUES ($1,$2,$3,$4,$5)",
           [
@@ -296,11 +297,11 @@ export async function createOrder(
             option.additional_price_cents,
           ],
         );
+        if (option.stock_quantity !== null)
+          await moveInventory(client, tenant.id, order.rows[0].id, { kind: "option", id: option.id }, -row.quantity);
+      }
       if (row.product.stock_quantity !== null)
-        await client.query(
-          "UPDATE products SET stock_quantity = stock_quantity - $1, updated_at = now() WHERE id = $2 AND tenant_id = $3",
-          [row.quantity, row.productId, tenant.id],
-        );
+        await moveInventory(client, tenant.id, order.rows[0].id, { kind: "product", id: row.productId }, -row.quantity);
     }
     await client.query(
       "INSERT INTO order_status_history (tenant_id, order_id, status, actor_type) VALUES ($1,$2,'NEW','CUSTOMER')",
