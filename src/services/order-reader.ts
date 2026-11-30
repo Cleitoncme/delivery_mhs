@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
 import { query, withTransaction } from "@/lib/db";
+import { restoreNewOrderInventory } from "./inventory-db";
 import { ApiError } from "@/lib/api";
 import { cookieOptions, hashToken, requireAdmin } from "@/lib/admin-auth";
 import { nextOrderStatus } from "@/lib/order-flow";
@@ -136,6 +137,8 @@ export async function cancelOrder(
       );
     if (!activeOrderStatuses.includes(order.status as (typeof activeOrderStatuses)[number]))
       throw new ApiError(409, "Este pedido não pode mais ser cancelado.");
+    if (order.status === "NEW")
+      await restoreNewOrderInventory(client, session.tenantId, id);
     await client.query(
       `INSERT INTO order_cancellations
        (tenant_id,order_id,previous_status,reason,internal_note,actor_id)

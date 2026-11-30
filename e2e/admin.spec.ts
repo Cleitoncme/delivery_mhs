@@ -21,7 +21,7 @@ const test = base.extend<{ shop: Shop }>({
       for (const table of ["integration_events","order_access","order_cancellations","order_status_history","order_item_options","order_items","orders","addresses","customers"])
         await pool.query(`DELETE FROM ${table} WHERE tenant_id=$1`, [tenantId]);
       await pool.query("DELETE FROM admin_users WHERE id=$1", [userId]);
-      for (const table of ["products","categories"]) await pool.query(`DELETE FROM ${table} WHERE tenant_id=$1`, [tenantId]);
+      for (const table of ["product_options","product_option_groups","products","categories"]) await pool.query(`DELETE FROM ${table} WHERE tenant_id=$1`, [tenantId]);
       await pool.query("DELETE FROM tenants WHERE id=$1", [tenantId]);
       await pool.end();
     }
@@ -31,15 +31,54 @@ test.describe.configure({ timeout: 90000 });
 async function login(request: APIRequestContext, shop: Shop) {
   expect((await request.post("/api/admin/session", { headers: { Origin: origin }, data: { slug: shop.slug, email: shop.email, password: shop.password } })).status()).toBe(200);
 }
-async function order(request: APIRequestContext, shop: Shop, fulfillment = "PICKUP") {
+async function submitOrder(request: APIRequestContext, shop: Shop, fulfillment: string, optionIds: string[], quantity: number) {
   const response = await request.post(`/api/v1/lojas/${shop.slug}/pedidos`, {
     headers: { "Idempotency-Key": randomUUID() },
-    data: { customer: { name: "Cliente Teste", phone: "49999999999" }, fulfillment, payment: "PIX", items: [{ productId: shop.productId, quantity: 1, optionIds: [] }],
+    data: { customer: { name: "Cliente Teste", phone: "49999999999" }, fulfillment, payment: "PIX", items: [{ productId: shop.productId, quantity, optionIds }],
       ...(fulfillment === "DELIVERY" ? { address: { street: "Rua Teste", number: "1", neighborhood: "Centro", city: "Chapecó", state: "SC", zipCode: "89801000" } } : {}) },
   });
+  return response;
+}
+async function order(request: APIRequestContext, shop: Shop, fulfillment = "PICKUP") {
+  const response = await submitOrder(request, shop, fulfillment, [], 1);
   expect(response.status()).toBe(201);
   return await response.json() as { id: string; number: string };
 }
+test("estoque de complementos e devolução concorrente somente em Novo", async ({ request, shop }) => {
+  const group = randomUUID();
+  const option = randomUUID();
+  await shop.pool.query("UPDATE products SET stock_quantity=4 WHERE id=$1", [shop.productId]);
+  await shop.pool.query("INSERT INTO product_option_groups(id,tenant_id,product_id,name,max_selections) VALUES($1,$2,$3,'Grupo',1)", [group, shop.tenantId, shop.productId]);
+  await shop.pool.query("INSERT INTO product_options(id,tenant_id,option_group_id,name,stock_quantity) VALUES($1,$2,$3,'Extra',2)", [option, shop.tenantId, group]);
+  const submit = () => submitOrder(request, shop, "PICKUP", [option], 2);
+  const stock = async () => (await shop.pool.query(
+    "SELECT p.stock_quantity AS product, o.stock_quantity AS option FROM products p CROSS JOIN product_options o WHERE p.id=$1 AND o.id=$2",
+    [shop.productId, option],
+  )).rows[0];
+  const orders = await Promise.all([submit(), submit()]);
+  expect(orders.map((response) => response.status()).sort()).toEqual([201, 409]);
+  const { id } = await orders.find((response) => response.ok())!.json();
+  expect(await stock()).toEqual({ product: 2, option: 0 });
+  await login(request, shop);
+  const cancel = (id: string, expectedStatus: string) => request.post(
+    `/api/admin/pedidos/${id}/cancelamento`,
+    { headers: { Origin: origin }, data: { expectedStatus, reason: "OTHER" } },
+  );
+  const cancellations = await Promise.all([cancel(id, "NEW"), cancel(id, "NEW")]);
+  expect(cancellations.map((response) => response.status()).sort()).toEqual([200, 409]);
+  expect(await stock()).toEqual({ product: 4, option: 2 });
+  const movements = await shop.pool.query("SELECT quantity_delta FROM inventory_movements WHERE order_id=$1 ORDER BY quantity_delta", [id]);
+  expect(movements.rows.map((row) => row.quantity_delta)).toEqual([-2, -2, 2, 2]);
+
+  const next = await submit();
+  expect(next.status()).toBe(201);
+  const nextOrder = await next.json();
+  expect((await request.patch(`/api/admin/pedidos/${nextOrder.id}/status`, {
+    headers: { Origin: origin }, data: { expectedStatus: "NEW", status: "PREPARING" },
+  })).status()).toBe(200);
+  expect((await cancel(nextOrder.id, "PREPARING")).status()).toBe(200);
+  expect(await stock()).toEqual({ product: 2, option: 0 });
+});
 test("painel autentica e cliente acompanha status real após recarregar", async ({ page, browser, shop }) => {
   test.setTimeout(150000);
   const customer = await browser.newContext({ baseURL: origin });
