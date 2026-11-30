@@ -31,10 +31,13 @@ test("API lê catálogo do PostgreSQL e cria pedido idempotente", async ({
     notes: "Pedido automatizado de teste",
     items: [{ productId: product!.id, quantity: 1, optionIds: [] }],
   };
-  const first = await request.post("/api/v1/lojas/mhs-mercado/pedidos", {
+  const submit = (data: typeof payload) => request.post("/api/v1/lojas/mhs-mercado/pedidos", {
     headers: { "Idempotency-Key": idempotencyKey },
-    data: payload,
+    data,
   });
+  const responses = await Promise.all([submit(payload), submit(payload)]);
+  expect(responses.map((response) => response.status()).sort()).toEqual([200, 201]);
+  const first = responses.find((response) => response.status() === 201)!;
   expect(first.status()).toBe(201);
   const firstOrder = (await first.json()) as {
     id: string;
@@ -44,10 +47,7 @@ test("API lê catálogo do PostgreSQL e cria pedido idempotente", async ({
   expect(firstOrder.total).toBe(750);
   expect(firstOrder.repeated).toBe(false);
 
-  const repeated = await request.post("/api/v1/lojas/mhs-mercado/pedidos", {
-    headers: { "Idempotency-Key": idempotencyKey },
-    data: payload,
-  });
+  const repeated = responses.find((response) => response.status() === 200)!;
   expect(repeated.status()).toBe(200);
   const repeatedOrder = (await repeated.json()) as {
     id: string;
@@ -55,6 +55,9 @@ test("API lê catálogo do PostgreSQL e cria pedido idempotente", async ({
   };
   expect(repeatedOrder.id).toBe(firstOrder.id);
   expect(repeatedOrder.repeated).toBe(true);
+  const conflict = await submit({ ...payload, notes: "Outro pedido" });
+  expect(conflict.status()).toBe(409);
+  expect(conflict.headers()["set-cookie"]).toBeUndefined();
 });
 
 test("API rejeita pedido sem chave de idempotência", async ({ request }) => {

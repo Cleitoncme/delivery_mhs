@@ -19,9 +19,8 @@ const orderSelect = `SELECT jsonb_build_object(
  'id',o.id,'tenantId',o.tenant_id,'number',o.number::text,'status',o.status,'createdAt',o.created_at,
  'fulfillmentType',o.fulfillment,'paymentMethod',o.payment,'changeFor',o.change_for_cents,
  'notes',o.notes,'subtotal',o.subtotal_cents,'deliveryFee',o.delivery_fee_cents,'discount',o.discount_cents,'total',o.total_cents,
- 'customer',jsonb_build_object('id',c.id,'name',c.name,'phone',c.phone,'email',c.email),
- 'address',CASE WHEN a.id IS NULL THEN NULL ELSE jsonb_build_object('street',a.street,'number',a.number,
- 'complement',a.complement,'neighborhood',a.neighborhood,'city',a.city,'state',a.state,'zipCode',a.zip_code,'reference',a.reference) END,
+ 'customer',jsonb_build_object('id',o.customer_id,'name',o.customer_name,'phone',o.customer_phone,'email',o.customer_email),
+ 'address',o.delivery_address_snapshot,
  'items',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',i.id,'productId',i.product_id,'productName',i.product_name,
  'quantity',i.quantity,'unitPrice',i.unit_price_cents,'total',i.total_cents,'optionIds','[]'::jsonb,
  'selectedOptions',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',x.product_option_id,'name',x.option_name,'additionalPrice',x.additional_price_cents))
@@ -31,8 +30,7 @@ const orderSelect = `SELECT jsonb_build_object(
  FROM order_status_history h WHERE h.order_id=o.id AND h.tenant_id=o.tenant_id),'[]'::jsonb),
  'cancellation',CASE WHEN oc.order_id IS NULL THEN NULL ELSE jsonb_build_object(
    'reason',oc.reason,'note',oc.internal_note,'previousStatus',oc.previous_status,'at',oc.created_at) END
-) AS data FROM orders o JOIN customers c ON c.id=o.customer_id AND c.tenant_id=o.tenant_id
-LEFT JOIN addresses a ON a.id=o.address_id AND a.tenant_id=o.tenant_id
+) AS data FROM orders o
 LEFT JOIN order_cancellations oc ON oc.order_id=o.id AND oc.tenant_id=o.tenant_id`;
 
 export async function listAdminOrders(
