@@ -1,7 +1,7 @@
 import { expect as baseExpect, test as base, type APIRequestContext } from "@playwright/test";
 import { createHash, randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { Pool } from "pg";
-const origin = "http://127.0.0.1:3000";
+const origin = `http://127.0.0.1:${Number(process.env.E2E_PORT ?? 3000)}`;
 // New routes compile on first access in the local Next development server.
 const expect = baseExpect.configure({ timeout: 30000 });
 type Shop = { slug: string; tenantId: string; productId: string; email: string; password: string; userId: string; pool: Pool };
@@ -79,6 +79,30 @@ test("estoque de complementos e devolução concorrente somente em Novo", async 
   expect((await cancel(nextOrder.id, "PREPARING")).status()).toBe(200);
   expect(await stock()).toEqual({ product: 2, option: 0 });
 });
+test("visitante preserva cadastro e dados históricos ao repetir telefone", async ({ request, shop }) => {
+  const first = await order(request, shop, "DELIVERY");
+  const second = await request.post(`/api/v1/lojas/${shop.slug}/pedidos`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: {
+      customer: { name: "Outro nome", phone: "+55 (49) 99999-9999", email: "outro@example.test" },
+      fulfillment: "PICKUP", payment: "PIX",
+      items: [{ productId: shop.productId, quantity: 1 }],
+    },
+  });
+  expect(second.status()).toBe(201);
+  const { id: secondId } = await second.json();
+  const customers = await shop.pool.query("SELECT name,phone,email FROM customers WHERE tenant_id=$1", [shop.tenantId]);
+  expect(customers.rows).toEqual([{ name: "Cliente Teste", phone: "49999999999", email: null }]);
+  await login(request, shop);
+  const response = await request.get("/api/admin/pedidos");
+  expect(response.status()).toBe(200);
+  const { orders } = await response.json();
+  expect(orders).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: first.id, customer: expect.objectContaining({ name: "Cliente Teste" }), address: expect.objectContaining({ street: "Rua Teste" }) }),
+    expect.objectContaining({ id: secondId, customer: expect.objectContaining({ name: "Outro nome", phone: "49999999999" }), address: null }),
+  ]));
+});
+
 test("painel autentica e cliente acompanha status real após recarregar", async ({ page, browser, shop }) => {
   test.setTimeout(150000);
   const customer = await browser.newContext({ baseURL: origin });

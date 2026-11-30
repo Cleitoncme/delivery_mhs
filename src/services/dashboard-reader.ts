@@ -94,9 +94,9 @@ export async function readDashboard(
         createdAt: string;
       }>(
         `WITH bounds AS (${bounds})
-         SELECT o.id,o.number::text number,c.name AS "customerName",o.status,
+         SELECT o.id,o.number::text number,o.customer_name AS "customerName",o.status,
            o.total_cents AS total,o.created_at AS "createdAt"
-         FROM orders o JOIN customers c ON c.id=o.customer_id AND c.tenant_id=o.tenant_id
+         FROM orders o
          CROSS JOIN bounds b
          WHERE o.tenant_id=$1 AND (
            o.status IN ('NEW','PREPARING','READY','OUT_FOR_DELIVERY') OR

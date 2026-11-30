@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient, QueryResultRow } from "pg";
 import { z } from "zod";
 import { ApiError } from "@/lib/api";
@@ -13,7 +13,12 @@ export const createOrderSchema = z
       phone: z
         .string()
         .trim()
-        .regex(/^[0-9()\s-]{10,20}$/),
+        .regex(/^\+?[0-9()\s-]{10,24}$/)
+        .transform((value) => {
+          const digits = value.replace(/\D/g, "");
+          return digits.length >= 12 && digits.startsWith("55") ? digits.slice(2) : digits;
+        })
+        .pipe(z.string().regex(/^\d{10,11}$/, "Informe o telefone com DDD.")),
       email: z.string().trim().email().max(254).optional(),
     }),
     address: z
@@ -80,6 +85,8 @@ export async function createOrder(
   idempotencyKey: string,
   input: CreateOrderInput,
 ) {
+  idempotencyKey = idempotencyKey.toLowerCase();
+  const requestHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
   return withTransaction(async (client) => {
     const tenant = await one<{
       id: string;
@@ -92,18 +99,25 @@ export async function createOrder(
       "Loja não encontrada.",
       404,
     );
-    if (!tenant.is_open) throw new ApiError(409, "A loja está fechada.");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      `order-request:${tenant.id}:${idempotencyKey}`,
+    ]);
     const repeated = await client.query<{
       id: string;
       number: string;
       total_cents: number;
       status: string;
+      request_hash: string | null;
     }>(
-      "SELECT id, number, total_cents, status FROM orders WHERE tenant_id = $1 AND idempotency_key = $2",
+      "SELECT id, number, total_cents, status, request_hash FROM orders WHERE tenant_id = $1 AND idempotency_key = $2",
       [tenant.id, idempotencyKey],
     );
-    if (repeated.rows[0])
+    if (repeated.rows[0]) {
+      if (repeated.rows[0].request_hash !== requestHash)
+        throw new ApiError(409, "Chave de idempotência já utilizada.");
       return { ...mapOrder(repeated.rows[0]), repeated: true };
+    }
+    if (!tenant.is_open) throw new ApiError(409, "A loja está fechada.");
     const productIds = input.items.map((item) => item.productId);
     if (new Set(productIds).size !== productIds.length)
       throw new ApiError(
@@ -203,7 +217,7 @@ export async function createOrder(
         );
     }
     const customer = await client.query<{ id: string }>(
-      "INSERT INTO customers (tenant_id, name, phone, email) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, phone) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, updated_at = now() RETURNING id",
+      "INSERT INTO customers (tenant_id, name, phone, email) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, phone) DO NOTHING RETURNING id",
       [
         tenant.id,
         input.customer.name,
@@ -211,6 +225,10 @@ export async function createOrder(
         input.customer.email ?? null,
       ],
     );
+    const customerId = customer.rows[0]?.id ?? (await client.query<{ id: string }>(
+      "SELECT id FROM customers WHERE tenant_id=$1 AND phone=$2",
+      [tenant.id, input.customer.phone],
+    )).rows[0].id;
     let addressId: string | null = null;
     if (input.fulfillment === "DELIVERY") {
       const address = input.address!;
@@ -219,7 +237,7 @@ export async function createOrder(
           "INSERT INTO addresses (tenant_id, customer_id, street, number, complement, neighborhood, city, state, zip_code, reference) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id",
           [
             tenant.id,
-            customer.rows[0].id,
+            customerId,
             address.street,
             address.number,
             address.complement ?? null,
@@ -257,11 +275,12 @@ export async function createOrder(
       total_cents: number;
       status: string;
     }>(
-      "INSERT INTO orders (tenant_id, number, customer_id, address_id, fulfillment, payment, change_for_cents, notes, subtotal_cents, delivery_fee_cents, total_cents, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id, number, total_cents, status",
+      `INSERT INTO orders (tenant_id, number, customer_id, address_id, fulfillment, payment, change_for_cents, notes, subtotal_cents, delivery_fee_cents, total_cents, idempotency_key, customer_name, customer_phone, customer_email, delivery_address_snapshot, request_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id, number, total_cents, status`,
       [
         tenant.id,
         number,
-        customer.rows[0].id,
+        customerId,
         addressId,
         input.fulfillment,
         input.payment,
@@ -271,6 +290,11 @@ export async function createOrder(
         deliveryFee,
         total,
         idempotencyKey,
+        input.customer.name,
+        input.customer.phone,
+        input.customer.email ?? null,
+        input.fulfillment === "DELIVERY" ? JSON.stringify(input.address) : null,
+        requestHash,
       ],
     );
     for (const row of rows) {

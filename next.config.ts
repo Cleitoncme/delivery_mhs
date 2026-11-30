@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const config: NextConfig = {
+  distDir: process.env.E2E_BUILD_DIR,
   poweredByHeader: false,
   async headers() {
     return [{ source: "/(.*)", headers: [
